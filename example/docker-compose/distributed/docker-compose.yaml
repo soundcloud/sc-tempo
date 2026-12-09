@@ -177,7 +177,7 @@ services:
       - mkdir -p /data/tempo && minio server /data --console-address ':9001'
 
   redpanda:
-    image: redpandadata/redpanda:latest
+    image: redpandadata/redpanda:latest@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd
     ports:
       - "9092:9092" # Kafka API for clients
     command: >
@@ -189,7 +189,7 @@ services:
   # this is a hack to force there to always be a topic with 2 partitions so the example works
   # todo: remove this once we properly always set the partitions correctly
   redpanda-init:
-    image: redpandadata/redpanda:latest
+    image: redpandadata/redpanda:latest@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd
     depends_on:
       - redpanda
     entrypoint: [ "/bin/bash", "-c" ]
@@ -245,7 +245,7 @@ services:
 
   # supporting services - metrics and visualization
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:latest@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
     command:
       - --config.file=/etc/prometheus.yaml
       - --web.enable-remote-write-receiver
