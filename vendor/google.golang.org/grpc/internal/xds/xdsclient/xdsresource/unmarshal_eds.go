@@ -25,7 +25,6 @@ import (
 
 	v3corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	v3endpointpb "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
-	v3typepb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"google.golang.org/grpc/experimental/balancer/hostname"
 	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/pretty"
@@ -77,25 +76,15 @@ func parseAddress(socketAddress *v3corepb.SocketAddress) string {
 	return net.JoinHostPort(socketAddress.GetAddress(), strconv.Itoa(int(socketAddress.GetPortValue())))
 }
 
-func parseDropPolicy(dropPolicy *v3endpointpb.ClusterLoadAssignment_Policy_DropOverload) OverloadDropConfig {
-	percentage := dropPolicy.GetDropPercentage()
-	var (
-		numerator   = percentage.GetNumerator()
-		denominator uint32
-	)
-	switch percentage.GetDenominator() {
-	case v3typepb.FractionalPercent_HUNDRED:
-		denominator = 100
-	case v3typepb.FractionalPercent_TEN_THOUSAND:
-		denominator = 10000
-	case v3typepb.FractionalPercent_MILLION:
-		denominator = 1000000
+func parseDropPolicy(dropPolicy *v3endpointpb.ClusterLoadAssignment_Policy_DropOverload) (OverloadDropConfig, error) {
+	fp, err := NewFractionalPercent(dropPolicy.GetDropPercentage())
+	if err != nil {
+		return OverloadDropConfig{}, fmt.Errorf("EDS response contains a drop policy with %v", err)
 	}
 	return OverloadDropConfig{
-		Category:    dropPolicy.GetCategory(),
-		Numerator:   numerator,
-		Denominator: denominator,
-	}
+		Category:       dropPolicy.GetCategory(),
+		DropPercentage: fp,
+	}, nil
 }
 
 func parseEndpoints(lbEndpoints []*v3endpointpb.LbEndpoint, uniqueEndpointAddrs map[string]bool) ([]Endpoint, error) {
@@ -179,7 +168,11 @@ func hashKeyFromMetadata(metadata map[string]any) string {
 func parseEDSRespProto(m *v3endpointpb.ClusterLoadAssignment) (EndpointsUpdate, error) {
 	ret := EndpointsUpdate{}
 	for _, dropPolicy := range m.GetPolicy().GetDropOverloads() {
-		ret.Drops = append(ret.Drops, parseDropPolicy(dropPolicy))
+		drop, err := parseDropPolicy(dropPolicy)
+		if err != nil {
+			return EndpointsUpdate{}, err
+		}
+		ret.Drops = append(ret.Drops, drop)
 	}
 	priorities := make(map[uint32]map[string]bool)
 	sumOfWeights := make(map[uint32]uint64)

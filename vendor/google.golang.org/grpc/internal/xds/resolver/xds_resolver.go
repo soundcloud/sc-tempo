@@ -40,6 +40,7 @@ import (
 	"google.golang.org/grpc/internal/xds/xdsclient"
 	"google.golang.org/grpc/internal/xds/xdsclient/xdsresource"
 	"google.golang.org/grpc/internal/xds/xdsdepmgr"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/resolver"
 )
 
@@ -104,6 +105,7 @@ func init() {
 
 	rinternal.NewWRR = wrr.NewRandom
 	rinternal.NewXDSClient = xdsclient.DefaultPool.NewClient
+	rinternal.OnCommittedFuncFromContext = onCommittedFuncFromContext
 }
 
 type xdsResolverBuilder struct {
@@ -142,6 +144,8 @@ func (b *xdsResolverBuilder) Build(target resolver.Target, cc resolver.ClientCon
 		httpFilters:     make(map[clientFilterKey]httpfilter.ClientFilter),
 		channelID:       rand.Uint64(),
 		ldsResourceName: ldsResourceName,
+		target:          target.String(),
+		metricsRecorder: opts.MetricsRecorder,
 
 		// serializer used to synchronize the following:
 		// - updates from the dependency manager. This could lead to generation
@@ -233,11 +237,14 @@ type xdsResolver struct {
 	xdsClient       xdsclient.XDSClient
 	xdsClientClose  func()
 	channelID       uint64 // Unique random ID for the channel owning this resolver.
+	target          string
+	metricsRecorder estats.MetricsRecorder
+
 	// All methods on the xdsResolver type except for the ones invoked by gRPC,
 	// i.e ResolveNow() and Close(), are guaranteed to execute in the context of
 	// this serializer's callback. We use the serializer because these shared
 	// states are accessed by each RPC when it is committed, and so
-	// serializer is preffered over a mutex.
+	// serializer is preferred over a mutex.
 	serializer       *grpcsync.CallbackSerializer
 	serializerCancel context.CancelFunc
 
@@ -284,15 +291,34 @@ func (r *xdsResolver) Close() {
 	if r.dm != nil {
 		r.dm.Close()
 	}
-	if r.xdsClientClose != nil {
-		r.xdsClientClose()
-	}
 	if r.curConfigSelector != nil {
 		r.curConfigSelector.stop()
 	}
 	for _, cf := range r.httpFilters {
 		cf.Close()
 	}
+	// Release the xDS client only after the filters are torn down: filters
+	// may hold side channels whose credentials are owned by the client's
+	// bootstrap config and are released when the last reference to the
+	// client is dropped.
+	if r.xdsClientClose != nil {
+		r.xdsClientClose()
+	}
+	// Drop field references so the resolver isn't retained across ClientConn
+	// close via any cross-object retention chain (e.g. ClientConn holding the
+	// ServiceConfig that captures the configSelector, shared xDS-client
+	// watcher metadata, channelz trace entries). Each nil individually looks
+	// harmless; the combination breaks the multi-path retention observed when
+	// callers repeatedly Close and redial DirectPath channels.
+	r.cc = nil
+	r.curConfigSelector = nil
+	r.dm = nil
+	r.xdsClient = nil
+	r.xdsClientClose = nil
+	r.httpFilters = nil
+	r.activeClusters = nil
+	r.activePlugins = nil
+	r.xdsConfig = nil
 	r.logger.Infof("Shutdown")
 }
 
@@ -312,13 +338,7 @@ func (r *xdsResolver) Update(config *xdsresource.XDSConfig) {
 			r.onResourceError(err)
 			return
 		}
-		if !r.sendNewServiceConfig(cs) {
-			// Channel didn't like the update we provided (unexpected); erase
-			// this config selector and ignore this update, continuing with
-			// the previous config selector.
-			cs.stop()
-			return
-		}
+		r.sendNewServiceConfig(cs)
 
 		if r.curConfigSelector != nil {
 			r.curConfigSelector.stop()
@@ -335,11 +355,12 @@ func (r *xdsResolver) Error(err error) {
 
 // sendNewServiceConfig prunes active clusters, generates a new service config
 // based on the current set of active clusters, and sends an update to the
-// channel with that service config and the provided config selector.  Returns
-// false if an error occurs while sending an update to the channel.
+// channel with that service config and the provided config selector. It is safe
+// to ignore the error from `cc.UpdateState` because the clientconn uses the
+// given configSelector even if it returns an error.
 //
 // Only executed in the context of a serializer callback.
-func (r *xdsResolver) sendNewServiceConfig(cs stoppableConfigSelector) bool {
+func (r *xdsResolver) sendNewServiceConfig(cs stoppableConfigSelector) {
 	// Delete entries from r.activeClusters with zero references;
 	// otherwise serviceConfigJSON will generate a config including
 	// them.
@@ -357,7 +378,7 @@ func (r *xdsResolver) sendNewServiceConfig(cs stoppableConfigSelector) bool {
 		// more meaningful error, as opposed to one that says that pick_first
 		// received no addresses.
 		r.cc.ReportError(errCS.err)
-		return true
+		return
 	}
 
 	sc := serviceConfigJSON(r.activeClusters, r.activePlugins)
@@ -371,13 +392,7 @@ func (r *xdsResolver) sendNewServiceConfig(cs stoppableConfigSelector) bool {
 	}, cs)
 	state = xdsresource.SetXDSConfig(state, r.xdsConfig)
 	state = xdsdepmgr.SetXDSClusterSubscriber(state, r.dm)
-	if err := r.cc.UpdateState(xdsclient.SetClient(state, r.xdsClient)); err != nil {
-		if r.logger.V(2) {
-			r.logger.Infof("Channel rejected new state: %+v with error: %v", state, err)
-		}
-		return false
-	}
-	return true
+	r.cc.UpdateState(xdsclient.SetClient(state, r.xdsClient))
 }
 
 // newConfigSelector creates a new config selector using the most recently
@@ -431,11 +446,13 @@ func (r *xdsResolver) newConfigSelector() (_ *configSelector, err error) {
 				}
 				return nil, err
 			}
-			clusters.Add(&routeCluster{
+			routeCluster := &routeCluster{
 				name:        clusterName,
 				interceptor: interceptor,
-			}, 1)
-			interceptors = append(interceptors, interceptor)
+			}
+			rc := grpcsync.NewRefCounted(routeCluster, func() { interceptor.Close() })
+			cs.routes[i].routeClusters = append(cs.routes[i].routeClusters, rc)
+			clusters.Add(rc, 1)
 			ci := r.addOrGetActiveClusterInfo(clusterName, "")
 			ci.cfg = xdsChildConfig{ChildPolicy: balancerConfig(r.xdsConfig.RouteConfig.ClusterSpecifierPlugins[rt.ClusterSpecifierPlugin])}
 			cs.plugins[clusterName] = ci
@@ -453,18 +470,19 @@ func (r *xdsResolver) newConfigSelector() (_ *configSelector, err error) {
 					}
 					return nil, err
 				}
-				clusters.Add(&routeCluster{
+				routeCluster := &routeCluster{
 					name:        clusterName,
 					interceptor: interceptor,
-				}, int64(wc.Weight))
-				interceptors = append(interceptors, interceptor)
+				}
+				rc := grpcsync.NewRefCounted(routeCluster, func() { interceptor.Close() })
+				cs.routes[i].routeClusters = append(cs.routes[i].routeClusters, rc)
+				clusters.Add(rc, int64(wc.Weight))
 				ci := r.addOrGetActiveClusterInfo(clusterName, wc.Name)
 				ci.cfg = xdsChildConfig{ChildPolicy: newBalancerConfig(cdsName, cdsBalancerConfig{Cluster: wc.Name})}
 				cs.clusters[clusterName] = ci
 			}
 		}
 		cs.routes[i].clusters = clusters
-		cs.routes[i].interceptors = interceptors
 		cs.routes[i].m = xdsresource.RouteToMatcher(rt)
 		cs.routes[i].actionType = rt.ActionType
 		if rt.MaxStreamDuration == nil {
@@ -657,6 +675,11 @@ type interceptorList struct {
 }
 
 func (il *interceptorList) NewStream(ctx context.Context, ri iresolver.RPCInfo, newStream func(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStream, error), opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	onCommit := onCommittedFuncFromContext(ctx)
+	if onCommit == nil {
+		return nil, fmt.Errorf("xds: onCommit callback not found in context")
+	}
+
 	for idx := len(il.interceptors) - 1; idx >= 0; idx-- {
 		ns := newStream
 		i := il.interceptors[idx]
@@ -664,13 +687,52 @@ func (il *interceptorList) NewStream(ctx context.Context, ri iresolver.RPCInfo, 
 			return i.NewStream(ctx, ri, ns, opts...)
 		}
 	}
-	return newStream(ctx, opts...)
+
+	newOpts := slices.Clone(opts)
+	newOpts = append(newOpts, grpc.OnFinish(func(error) { onCommit() }))
+	cs, err := newStream(ctx, newOpts...)
+	if err != nil {
+		onCommit()
+		return nil, err
+	}
+	return &wrappedClientStream{
+		ClientStream: cs,
+		onCommit:     onCommit,
+	}, nil
 }
 
 func (il *interceptorList) Close() {
 	for _, i := range il.interceptors {
 		i.Close()
 	}
+}
+
+// wrappedClientStream wraps a grpc.ClientStream and invokes a callback when the
+// RPC is committed. This is used to manage reference counts for clusters and
+// plugins in the xdsResolver.
+type wrappedClientStream struct {
+	grpc.ClientStream        // ClientStream possibly wrapped by xDS HTTP filters.
+	onCommit          func() // Callback to invoke when the RPC is committed. Assumed to be idempotent.
+}
+
+func (ws *wrappedClientStream) Header() (metadata.MD, error) {
+	defer ws.onCommit()
+	return ws.ClientStream.Header()
+}
+
+func (ws *wrappedClientStream) Trailer() metadata.MD {
+	defer ws.onCommit()
+	return ws.ClientStream.Trailer()
+}
+
+func (ws *wrappedClientStream) Context() context.Context {
+	defer ws.onCommit()
+	return ws.ClientStream.Context()
+}
+
+func (ws *wrappedClientStream) RecvMsg(m any) error {
+	defer ws.onCommit()
+	return ws.ClientStream.RecvMsg(m)
 }
 
 // getOrCreateClientFilter retrieves an existing client filter from the
@@ -685,7 +747,11 @@ func (r *xdsResolver) getOrCreateClientFilter(builder httpfilter.ClientFilterBui
 		return clientFilter
 	}
 
-	cf := builder.BuildClientFilter(httpfilter.ClientFilterOptions{FilterName: key.name})
+	cf := builder.BuildClientFilter(httpfilter.ClientFilterOptions{
+		FilterName:      key.name,
+		MetricsRecorder: r.metricsRecorder,
+		Target:          r.target,
+	})
 	r.httpFilters[key] = cf
 	return cf
 }
